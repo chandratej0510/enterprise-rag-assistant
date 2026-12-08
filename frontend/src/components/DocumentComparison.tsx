@@ -56,7 +56,16 @@ export default function DocumentComparison({ documents }: DocumentComparisonProp
         })
       });
 
-      if (!res.ok) throw new Error("Comparison failed. Check api key settings.");
+      if (!res.ok) {
+        let errorMessage = "Comparison failed. Check api key settings.";
+        try {
+          const errData = await res.json();
+          if (errData?.detail) errorMessage = errData.detail;
+        } catch {
+          // Ignore non-JSON error body
+        }
+        throw new Error(errorMessage);
+      }
       const data = await res.json();
       setComparison(data);
     } catch (err: any) {

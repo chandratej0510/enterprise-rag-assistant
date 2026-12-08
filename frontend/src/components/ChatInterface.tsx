@@ -48,21 +48,47 @@ export default function ChatInterface({ onCitationClick }: ChatInterfaceProps) {
         body: JSON.stringify({ query: userMsg.content, top_k: 3, use_reranker: useReranker }),
       });
       
-      const data = await response.json();
-      
+      let data: {
+        answer?: string;
+        context?: unknown[];
+        latency_ms?: number;
+        detail?: string;
+      } | null = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+
+      if (!response.ok) {
+        const errorDetail = data?.detail || `Request failed with status ${response.status}`;
+        throw new Error(errorDetail);
+      }
+
+      if (!data || typeof data.answer !== 'string' || !data.answer.trim()) {
+        throw new Error('Backend returned an empty response.');
+      }
+
+      const answer = data.answer;
+      const context = Array.isArray(data.context) ? data.context : [];
+      const latency = typeof data.latency_ms === 'number' ? data.latency_ms : undefined;
+
       setMessages(prev => [...prev, {
         id: Date.now().toString(),
         role: 'assistant',
-        content: data.answer,
-        context: data.context,
-        latency: data.latency_ms
+        content: answer,
+        context,
+        latency
       }]);
-    } catch (error) {
+    } catch (error: unknown) {
       console.error(error);
+      const message = error instanceof Error && error.message
+        ? `Error: ${error.message}`
+        : 'System error: Could not complete retrieval pipeline.';
       setMessages(prev => [...prev, {
         id: Date.now().toString(),
         role: 'assistant',
-        content: 'System error: Could not complete retrieval pipeline.'
+        content: message
       }]);
     } finally {
       setIsLoading(false);
