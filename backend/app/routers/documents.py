@@ -1,13 +1,18 @@
+import json
+import logging
 import os
 import shutil
 import uuid
 from fastapi import APIRouter, UploadFile, File, HTTPException
 from typing import List
 
-from app.models import DocumentInfo
+from app.models import DocumentInfo, ComparisonRequest, ComparisonResponse, ComparisonItem
 from app.services.ingestion import ingestion_service
 from app.services.vector_store import vector_store_service
 from app.services.database import db_service
+from app.services.generation import client, LLM_MODEL
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
@@ -69,8 +74,6 @@ async def get_system_stats():
         "vector_store": vector_store_service.get_stats(),
         "total_chunks_processed": sum(doc["chunks"] for doc in docs)
     }
-
-from app.models import ComparisonRequest, ComparisonResponse, ComparisonItem
 
 @router.get("/external-files")
 async def list_external_files():
@@ -190,21 +193,14 @@ async def compare_documents(request: ComparisonRequest):
         
     chunks_1 = db_service.get_document_chunks(request.doc_id_1)
     chunks_2 = db_service.get_document_chunks(request.doc_id_2)
-    
+
     text_1 = "\n".join([c["content"] for c in chunks_1[:15]])
     text_2 = "\n".join([c["content"] for c in chunks_2[:15]])
-    
-    parameters_def = [
-        {"name": "Contract Purpose", "search_keywords": ["agreement", "purpose", "entered", "between"]},
-        {"name": "Liability Limitations", "search_keywords": ["liability", "limit", "damages", "cap", "indirect"]},
-        {"name": "Termination & Notice Period", "search_keywords": ["termination", "terminate", "notice", "days", "expire"]},
-        {"name": "Governing Law & Jurisdiction", "search_keywords": ["governing law", "jurisdiction", "courts", "state", "laws"]}
-    ]
-    
+
+    if not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(status_code=502, detail="Clause comparison failed: OPENAI_API_KEY is not configured.")
+
     try:
-        from app.services.generation import client
-        import json
-        
         system_prompt = (
             "You are a legal contract analyzer. Compare the following two contracts on these exact parameters:\n"
             "1. Contract Purpose\n"
@@ -224,11 +220,11 @@ async def compare_documents(request: ComparisonRequest):
             "  \"summary\": \"Executive summary of key differences\"\n"
             "}"
         )
-        
-        user_prompt = f"Contract 1 ({doc_1['filename']}):\n{text_1[:3000]}\n\nContract 2 ({doc_2['filename']}):\n{text_2[:3000]}"
-        
+
+        user_prompt = f"Contract 1 ({doc_1['filename']}):\n{text_1[:8000]}\n\nContract 2 ({doc_2['filename']}):\n{text_2[:8000]}"
+
         response = await client.chat.completions.create(
-            model="gpt-3.5-turbo",
+            model=LLM_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
@@ -236,9 +232,13 @@ async def compare_documents(request: ComparisonRequest):
             temperature=0.2,
             response_format={"type": "json_object"}
         )
-        
-        result_json = json.loads(response.choices[0].message.content)
-        
+
+        content = response.choices[0].message.content
+        if not content:
+            raise ValueError("LLM returned an empty comparison response.")
+
+        result_json = json.loads(content)
+
         comparison_items = [
             ComparisonItem(
                 parameter=item["parameter"],
@@ -247,74 +247,17 @@ async def compare_documents(request: ComparisonRequest):
                 analysis=item["analysis"]
             ) for item in result_json["parameters"]
         ]
-        
+
         return ComparisonResponse(
             doc_1_name=doc_1["filename"],
             doc_2_name=doc_2["filename"],
             parameters=comparison_items,
             summary=result_json["summary"]
         )
-        
+
     except Exception as e:
-        comparison_items = []
-        
-        for param in parameters_def:
-            best_chunk_1 = ""
-            for kw in param["search_keywords"]:
-                matched = [c["content"] for c in chunks_1 if kw.lower() in c["content"].lower()]
-                if matched:
-                    best_chunk_1 = matched[0]
-                    break
-            if not best_chunk_1 and chunks_1:
-                best_chunk_1 = chunks_1[0]["content"]
-                
-            best_chunk_2 = ""
-            for kw in param["search_keywords"]:
-                matched = [c["content"] for c in chunks_2 if kw.lower() in c["content"].lower()]
-                if matched:
-                    best_chunk_2 = matched[0]
-                    break
-            if not best_chunk_2 and chunks_2:
-                best_chunk_2 = chunks_2[0]["content"]
-            
-            val_1 = best_chunk_1[:250].strip().replace("\n", " ") + "..." if len(best_chunk_1) > 250 else best_chunk_1
-            val_2 = best_chunk_2[:250].strip().replace("\n", " ") + "..." if len(best_chunk_2) > 250 else best_chunk_2
-            
-            analysis = ""
-            if "governing" in param["name"].lower():
-                state_1 = "Delaware" if "delaware" in val_1.lower() else ("california" if "california" in val_1.lower() else ("texas" if "texas" in val_1.lower() else "unspecified"))
-                state_2 = "Delaware" if "delaware" in val_2.lower() else ("california" if "california" in val_2.lower() else ("texas" if "texas" in val_2.lower() else "unspecified"))
-                if state_1 != "unspecified" and state_2 != "unspecified":
-                    if state_1 != state_2:
-                        analysis = f"Jurisdiction mismatch: Document 1 specifies {state_1} while Document 2 specifies {state_2}."
-                    else:
-                        analysis = f"Both agreements are governed by the laws of the State of {state_1}."
-                else:
-                    analysis = "Jurisdiction clauses differ. Review is recommended to align dispute resolutions."
-            elif "liability" in param["name"].lower():
-                cap_1 = "liability exclusion" if "consequential" in val_1.lower() else "standard liability"
-                cap_2 = "liability cap" if "capped" in val_2.lower() or "limit" in val_2.lower() else "general liability"
-                analysis = f"Variance detected: Document 1 outlines {cap_1} terms, while Document 2 implements a {cap_2} framework."
-            elif "termination" in param["name"].lower():
-                analysis = "Comparative review recommends aligning notice periods. Notice conditions and auto-renew terms vary between the documents."
-            else:
-                analysis = "Variance analysis shows differences in agreement scoping and contracting parties."
-                
-            comparison_items.append(
-                ComparisonItem(
-                    parameter=param["name"],
-                    doc_1_val=val_1,
-                    doc_2_val=val_2,
-                    analysis=analysis
-                )
-            )
-            
-        return ComparisonResponse(
-            doc_1_name=doc_1["filename"],
-            doc_2_name=doc_2["filename"],
-            parameters=comparison_items,
-            summary=f"Automated comparison between {doc_1['filename']} and {doc_2['filename']}. Variance is detected in Liability limits, Termination notice conditions, and Governing Law. Review the parameters below for details."
-        )
+        logger.exception("Clause comparison failed using model '%s': %s", LLM_MODEL, e)
+        raise HTTPException(status_code=502, detail=f"Clause comparison failed: {str(e)}")
 
 @router.get("/{document_id}")
 async def get_document_details(document_id: str):

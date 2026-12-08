@@ -22,7 +22,10 @@ async def chat_endpoint(request: ChatRequest):
     final_docs = retrieved_docs[:request.top_k]
     
     # 3. Generate Answer
-    answer = await generation_service.generate_response(request.query, final_docs)
+    try:
+        answer = await generation_service.generate_response(request.query, final_docs)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
     
     end_time = time.time()
     latency_ms = (end_time - start_time) * 1000
